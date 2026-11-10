@@ -26,3 +26,5 @@ user_data/
 
 logs/*
 !logs/.gitkeep
+# 私密設定（含 ntfy topic）
+.env
