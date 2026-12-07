@@ -22,8 +22,7 @@ MANUAL_RENOTIFY_SECONDS = 10 * 60
 MANUAL_WAIT_TIMEOUT_SECONDS = 2 * 60 * 60
 # 簽到頁若有多個計畫，用以下關鍵字定位要簽到的那一列（需同時包含所有關鍵字）
 SIGN_IN_PLAN_KEYWORDS = (
-    "境外學生學習、生活支援及職涯輔導",
-    "1150819 ~ 1151217",
+    "職涯",
     "勞僱型-工讀生",
 )
 
