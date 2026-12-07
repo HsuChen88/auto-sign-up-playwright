@@ -117,7 +117,9 @@ WORK_SCHEDULE = WorkSchedule([
     work_period(2026, 11, 2, 6, "例行檢查並提升系統安全性", hours=8),
     work_period(2026, 11, 9, 12, "例行檢查並提升系統安全性", hours=5),
     work_period(2026, 12, 7, 11, "規劃新校園徵才網", hours=8),
-    work_period(2026, 12, 14, 17, "規劃新校園徵才網", hours=5),
+    work_period(2026, 12, 14, 17, "校園徵才網管理功能新增", hours=5),
+    work_period(2026, 12, 28, 29, "校園徵才網自動化驗證", hours=8),
+    work_period(2026, 12, 30, 30, "討論、修正校園徵才網功能", hours=7),
 
     # 2027 年工作期間可接續新增在這裡。
 ])
