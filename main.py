@@ -1,5 +1,10 @@
 import asyncio
 import random
+import shlex
+import sys
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -9,7 +14,8 @@ from notifier import Level, notify
 
 # ========= 可調整參數 =========
 TARGET_URL = "https://cis.ncu.edu.tw/HumanSys/student/stdSignIn"
-USER_DATA_DIR = "./user_data"  # 瀏覽器資料夾（持久化）
+BASE_DIR = Path(__file__).resolve().parent  # 專案根目錄，不依賴 cwd 或固定路徑
+USER_DATA_DIR = str(BASE_DIR / "user_data")  # 瀏覽器資料夾（持久化）
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 SECONDS_PER_HOUR = 60 * 60
 SIGN_OUT_JITTER_SECONDS = 30 * 60
@@ -20,6 +26,10 @@ PORTAL_OAUTH_PREFIX = "https://portal.ncu.edu.tw/oauth"
 MANUAL_POLL_SECONDS = 5
 MANUAL_RENOTIFY_SECONDS = 10 * 60
 MANUAL_WAIT_TIMEOUT_SECONDS = 2 * 60 * 60
+# cron 在 Xvfb 虛擬螢幕執行，使用者看不到視窗。需要登入時：關閉瀏覽器釋放 profile，
+# 通知使用者在「看得到的螢幕」執行 try-login.py；登入成功後它會更新此標記檔，主程式偵測到就重開瀏覽器重試。
+LOGIN_DONE_FILE = Path(USER_DATA_DIR) / ".login_done"
+LOGIN_COMMAND = f"cd {shlex.quote(str(BASE_DIR))} && uv run python try-login.py"
 # 簽到頁若有多個計畫，用以下關鍵字定位要簽到的那一列（需同時包含所有關鍵字）
 SIGN_IN_PLAN_KEYWORDS = (
     "職涯",
@@ -128,26 +138,62 @@ async def human_delay(min_ms=500, max_ms=3000):
     delay = random.uniform(min_ms, max_ms) / 1000
     await asyncio.sleep(delay)
 
-# ========= 等待人工處理 =========
-async def wait_for_manual_action(page, reason: str, is_resolved):
-    """通知使用者並輪詢等待其在瀏覽器視窗處理完；逾時則丟出例外。"""
-    notify("🙋 需要你操作", reason, Level.URGENT)
-    try:
-        await page.bring_to_front()
-    except Exception:
-        pass
+# ========= 等待人工登入（瀏覽器已關閉） =========
+class ManualLoginRequired(Exception):
+    """目前 session 無法自動登入，需要使用者人工處理。"""
 
+
+async def wait_for_remote_login(reason: str):
+    """通知使用者執行 try-login.py，並等待標記檔更新；逾時則丟出 TimeoutError。"""
+    started = time.time()
+    notify(
+        "🙋 需要你登入",
+        f"{reason}\n請在看得到螢幕的環境執行：{LOGIN_COMMAND}\n登入成功後本程式會自動繼續。",
+        Level.URGENT,
+    )
     waited = 0
     while waited < MANUAL_WAIT_TIMEOUT_SECONDS:
-        if is_resolved():
-            print("✅ 偵測到已處理完成，自動繼續")
+        if LOGIN_DONE_FILE.exists() and LOGIN_DONE_FILE.stat().st_mtime > started:
+            notify("🔓 偵測到已登入", "重新開啟瀏覽器繼續流程")
             return
         await asyncio.sleep(MANUAL_POLL_SECONDS)
         waited += MANUAL_POLL_SECONDS
         if waited % MANUAL_RENOTIFY_SECONDS == 0:
-            notify("⏳ 仍在等你操作", f"{reason}（已等待 {waited // 60} 分鐘）", Level.URGENT)
+            notify("⏳ 仍在等你登入", f"已等待 {waited // 60} 分鐘，請執行：{LOGIN_COMMAND}", Level.URGENT)
 
-    raise TimeoutError(f"等待人工處理逾時（{MANUAL_WAIT_TIMEOUT_SECONDS // 60} 分鐘）：{reason}")
+    raise TimeoutError(f"等待人工登入逾時（{MANUAL_WAIT_TIMEOUT_SECONDS // 60} 分鐘）：{reason}")
+
+
+@asynccontextmanager
+async def open_browser():
+    async with async_playwright() as p:
+        context = await p.chromium.launch_persistent_context(
+            USER_DATA_DIR,
+            headless=False,
+            args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+            viewport={"width": 1280, "height": 800},
+            locale="zh-TW",
+            timezone_id="Asia/Taipei",
+        )
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            # 避免 webdriver 被檢測
+            await page.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+            yield page
+        finally:
+            await context.close()
+
+
+async def run_with_login_recovery(step, *args):
+    """每次嘗試都開新瀏覽器；需要登入時關閉瀏覽器、等使用者登入後重試。"""
+    while True:
+        try:
+            async with open_browser() as page:
+                return await step(page, *args)
+        except ManualLoginRequired as e:
+            await wait_for_remote_login(str(e))
 
 
 # ======== 確認已進入人事管理系統 =========
@@ -214,12 +260,7 @@ async def handle_log_in(page):
     # 如果沒有記住帳號資訊，或按下登入後仍在登入頁，則提示使用者手動登入
     if page.url.startswith(PORTAL_LOGIN_PREFIX):
         print("🔍 仍停留在登入頁（尚無有效登入 session），需要手動登入")
-        await wait_for_manual_action(
-            page,
-            "尚未登入 / 登入逾時，請在已開啟的瀏覽器視窗完成登入",
-            is_resolved=lambda: not page.url.startswith(PORTAL_LOGIN_PREFIX),
-        )
-        await human_delay(3000, 5000)
+        raise ManualLoginRequired("Portal 尚未登入 / 登入逾時")
 
 
 async def handle_timeout_page(page):
@@ -246,11 +287,7 @@ async def handle_oauth_page(page):
         await human_delay(3000, 5000)
     else:
         print("⚠️ 找不到「前往」按鈕，需要手動處理")
-        await wait_for_manual_action(
-            page,
-            "OAuth 跳轉頁找不到「前往」按鈕，請在瀏覽器視窗手動處理",
-            is_resolved=lambda: not page.url.startswith(PORTAL_OAUTH_PREFIX),
-        )
+        raise ManualLoginRequired("OAuth 跳轉頁找不到「前往」按鈕")
 
 
 # ========= 簽到 / 簽退流程 =========
@@ -301,17 +338,23 @@ async def sign_out(page, work_message: str):
     await human_delay(3000, 5000)
 
 
-async def run_automation(page, work_period):
-    sign_out_time = await sign_in(page, work_period)
+async def run_automation(work_period, sign_out_only=False):
+    if sign_out_only:  # 已簽到、僅補簽退（例如卡在登入後重新執行）
+        await run_with_login_recovery(sign_out, work_period.goal)
+        return
 
+    sign_out_time = await run_with_login_recovery(sign_in, work_period)
+
+    # 等待期間不開著瀏覽器，避免佔用 profile
     wait_seconds = max(0, (sign_out_time - datetime.now(TAIPEI_TZ)).total_seconds())
     await asyncio.sleep(wait_seconds)
 
-    await sign_out(page, work_period.goal)
+    await run_with_login_recovery(sign_out, work_period.goal)
 
 
 # ========= 主流程 =========
 async def main():
+    sign_out_only = "--sign-out-only" in sys.argv
     now = datetime.now(TAIPEI_TZ)
     today = now.date()
     work_period = WORK_SCHEDULE.find(today)
@@ -335,41 +378,17 @@ async def main():
         print(f"⏰ 目前時間：{now.strftime('%H:%M:%S')}，已過 8:00，直接開始執行")
     
 
-    async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            USER_DATA_DIR,
-            headless=False,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized"
-            ],
-            viewport={"width": 1280, "height": 800},
-            locale="zh-TW",
-            timezone_id="Asia/Taipei",
-        )
+    notify(
+        "🚀 自動簽到開始",
+        f"{today.isoformat()}｜工作 {work_period.hours} 小時｜{work_period.goal}",
+    )
 
-        page = context.pages[0] if context.pages else await context.new_page()
+    try:
+        await run_automation(work_period, sign_out_only)
+        notify("🎉 今日流程全部完成", "簽到與簽退皆已完成")
+    except Exception as e:
+        notify("❌ 自動簽到失敗", f"{type(e).__name__}: {e}", Level.URGENT)
 
-        # 避免 webdriver 被檢測
-        await page.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', {
-                get: () => undefined
-            });
-        """)
-
-        notify(
-            "🚀 自動簽到開始",
-            f"{today.isoformat()}｜工作 {work_period.hours} 小時｜{work_period.goal}",
-        )
-
-        try:
-            await run_automation(page, work_period)
-            notify("🎉 今日流程全部完成", "簽到與簽退皆已完成")
-        except Exception as e:
-            notify("❌ 自動簽到失敗", f"{type(e).__name__}: {e}", Level.URGENT)
-
-        
-        # input("按下 Enter 鍵結束程式...")
 
 if __name__ == "__main__":
     asyncio.run(main())
